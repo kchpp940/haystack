@@ -19,10 +19,162 @@ from haystack.core.pipeline.base import (
     _validate_component_output_keys,
 )
 from haystack.core.pipeline.utils import _deepcopy_with_exceptions
+from haystack.dataclasses import Document
 from haystack.dataclasses.breakpoints import Breakpoint
+from haystack.diagnostics import (
+    PromptBuilderDiagnostics,
+    RankerDiagnostics,
+    RetrieverDiagnostics,
+    get_retrieval_diagnostics,
+    is_retrieval_diagnostics_enabled,
+)
 from haystack.telemetry import pipeline_running
 
 logger = logging.getLogger(__name__)
+
+DIAGNOSTICS_OUTPUT_KEY = "_retrieval_diagnostics"
+
+
+def _is_retriever_component(instance: Any) -> bool:
+    class_name = instance.__class__.__name__
+    module_name = instance.__class__.__module__
+    return "Retriever" in class_name or "retrievers" in module_name
+
+
+def _is_ranker_component(instance: Any) -> bool:
+    class_name = instance.__class__.__name__
+    module_name = instance.__class__.__module__
+    return "Ranker" in class_name or "rankers" in module_name
+
+
+def _is_prompt_builder_component(instance: Any) -> bool:
+    class_name = instance.__class__.__name__
+    module_name = instance.__class__.__module__
+    return "PromptBuilder" in class_name or "builders.prompt_builder" in module_name
+
+
+def _collect_retriever_diagnostics(
+    component_name: str,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+) -> RetrieverDiagnostics | None:
+    documents = outputs.get("documents", [])
+    if not isinstance(documents, list):
+        return None
+
+    query = inputs.get("query")
+    if query is None:
+        query_embedding = inputs.get("query_embedding")
+        if query_embedding is not None:
+            query = "<embedding>"
+
+    top_k = inputs.get("top_k")
+    filters = inputs.get("filters")
+
+    docs_list: list[Document] = []
+    for doc in documents:
+        if isinstance(doc, Document):
+            docs_list.append(doc)
+
+    return RetrieverDiagnostics.from_documents(
+        component_name=component_name,
+        documents=docs_list,
+        query=query if isinstance(query, str) else None,
+        top_k=top_k if isinstance(top_k, int) else None,
+        filters=filters if isinstance(filters, dict) else None,
+    )
+
+
+def _collect_ranker_diagnostics(
+    component_name: str,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+) -> RankerDiagnostics | None:
+    input_docs = inputs.get("documents", [])
+    output_docs = outputs.get("documents", [])
+
+    if not isinstance(input_docs, list) or not isinstance(output_docs, list):
+        return None
+
+    input_list: list[Document] = []
+    for doc in input_docs:
+        if isinstance(doc, Document):
+            input_list.append(doc)
+
+    output_list: list[Document] = []
+    for doc in output_docs:
+        if isinstance(doc, Document):
+            output_list.append(doc)
+
+    top_k = inputs.get("top_k")
+
+    return RankerDiagnostics.from_documents(
+        component_name=component_name,
+        input_documents=input_list,
+        output_documents=output_list,
+        top_k=top_k if isinstance(top_k, int) else None,
+    )
+
+
+def _collect_prompt_builder_diagnostics(
+    component_name: str,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+    relevance_threshold: float = 0.1,
+) -> PromptBuilderDiagnostics | None:
+    documents = inputs.get("documents", [])
+    if not isinstance(documents, list):
+        return None
+
+    prompt = outputs.get("prompt")
+    if prompt is None:
+        prompt = outputs.get("messages")
+        if prompt is not None:
+            prompt = str(prompt)
+
+    template = inputs.get("template")
+
+    docs_list: list[Document] = []
+    for doc in documents:
+        if isinstance(doc, Document):
+            docs_list.append(doc)
+
+    return PromptBuilderDiagnostics.from_documents_and_prompt(
+        component_name=component_name,
+        documents=docs_list,
+        prompt=prompt if isinstance(prompt, str) else None,
+        template=template if isinstance(template, str) else None,
+        relevance_threshold=relevance_threshold,
+    )
+
+
+def _collect_component_diagnostics(
+    component_name: str,
+    instance: Any,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+) -> None:
+    diagnostics = get_retrieval_diagnostics()
+    if diagnostics is None:
+        return
+
+    diagnostics.component_inputs[component_name] = _deepcopy_with_exceptions(inputs)
+    diagnostics.component_outputs[component_name] = _deepcopy_with_exceptions(outputs)
+
+    if _is_retriever_component(instance):
+        retriever_diag = _collect_retriever_diagnostics(component_name, inputs, outputs)
+        if retriever_diag:
+            diagnostics.retrievers[component_name] = retriever_diag
+
+    elif _is_ranker_component(instance):
+        ranker_diag = _collect_ranker_diagnostics(component_name, inputs, outputs)
+        if ranker_diag:
+            diagnostics.rankers[component_name] = ranker_diag
+
+    elif _is_prompt_builder_component(instance):
+        prompt_diag = _collect_prompt_builder_diagnostics(component_name, inputs, outputs)
+        if prompt_diag:
+            diagnostics.prompt_builders[component_name] = prompt_diag
 
 
 class AsyncPipeline(PipelineBase):
@@ -42,6 +194,7 @@ class AsyncPipeline(PipelineBase):
         parent_span: tracing.Span | None = None,
         *,
         break_point: Breakpoint | None = None,
+        collect_diagnostics: bool = False,
     ) -> Mapping[str, Any]:
         """
         Executes a single component asynchronously.
@@ -54,6 +207,7 @@ class AsyncPipeline(PipelineBase):
 
         :param component_name: The name of the component.
         :param component_inputs: Inputs for the component.
+        :param collect_diagnostics: Whether to collect retrieval diagnostics for this component.
         :returns: Outputs from the component that can be yielded from run_async_generator.
         """
         if (
@@ -98,13 +252,24 @@ class AsyncPipeline(PipelineBase):
 
             _validate_component_output_keys(component_name, component, outputs)
 
+            if collect_diagnostics:
+                _collect_component_diagnostics(
+                    component_name=component_name,
+                    instance=instance,
+                    inputs=component_inputs,
+                    outputs=dict(outputs),
+                )
+
             span.set_tag(_COMPONENT_VISITS, component_visits[component_name])
             span.set_content_tag(_COMPONENT_OUTPUT, outputs)
 
             return outputs
 
     async def run_async_generator(  # noqa: PLR0915,C901
-        self, data: dict[str, Any], include_outputs_from: set[str] | None = None, concurrency_limit: int = 4
+        self,
+        data: dict[str, Any],
+        include_outputs_from: set[str] | None = None,
+        concurrency_limit: int = 4,
     ) -> AsyncIterator[dict[str, Any]]:
         """
         Executes the pipeline step by step asynchronously, yielding partial outputs when any component finishes.
@@ -229,6 +394,8 @@ class AsyncPipeline(PipelineBase):
         # We fill the queue once and raise if all components are BLOCKED
         self.validate_pipeline(self._fill_queue(ordered_names, inputs_state, component_visits))
 
+        collect_diagnostics_flag = is_retrieval_diagnostics_enabled()
+
         # Single parent span for entire pipeline execution
         with tracing.tracer.trace(
             "haystack.async_pipeline.run",
@@ -239,96 +406,52 @@ class AsyncPipeline(PipelineBase):
                 "haystack.pipeline.max_runs_per_component": self._max_runs_per_component,
             },
         ) as parent_span:
-            # -------------------------------------------------
-            # We define some functions here so that they have access to local runtime state
-            # (inputs, tasks, scheduled components) via closures.
-            # -------------------------------------------------
-            async def _run_highest_in_isolation(component_name: str) -> AsyncIterator[dict[str, Any]]:
-                """
-                Runs a component with HIGHEST priority in isolation.
+                # -------------------------------------------------
+                # We define some functions here so that they have access to local runtime state
+                # (inputs, tasks, scheduled components) via closures.
+                # -------------------------------------------------
+                async def _run_highest_in_isolation(component_name: str) -> AsyncIterator[dict[str, Any]]:
+                    """
+                    Runs a component with HIGHEST priority in isolation.
 
-                We need to run components with HIGHEST priority (i.e. components with GreedyVariadic input socket)
-                by themselves, without any other components running concurrently. Otherwise, downstream components
-                could produce additional inputs for the GreedyVariadic socket.
+                    We need to run components with HIGHEST priority (i.e. components with GreedyVariadic input socket)
+                    by themselves, without any other components running concurrently. Otherwise, downstream components
+                    could produce additional inputs for the GreedyVariadic socket.
 
-                :param component_name: The name of the component.
-                :return: An async iterator of partial outputs.
-                """
-                # 1) Wait for all in-flight tasks to finish
-                while running_tasks:
-                    done, _pending = await asyncio.wait(running_tasks.keys(), return_when=asyncio.ALL_COMPLETED)
-                    for finished in done:
-                        finished_component_name = running_tasks.pop(finished)
-                        partial_result = finished.result()
-                        scheduled_components.discard(finished_component_name)
-                        if partial_result:
-                            yield_dict = {finished_component_name: _deepcopy_with_exceptions(partial_result)}
-                            yield yield_dict  # partial outputs
+                    :param component_name: The name of the component.
+                    :return: An async iterator of partial outputs.
+                    """
+                    # 1) Wait for all in-flight tasks to finish
+                    while running_tasks:
+                        done, _pending = await asyncio.wait(running_tasks.keys(), return_when=asyncio.ALL_COMPLETED)
+                        for finished in done:
+                            finished_component_name = running_tasks.pop(finished)
+                            partial_result = finished.result()
+                            scheduled_components.discard(finished_component_name)
+                            if partial_result:
+                                yield_dict = {finished_component_name: _deepcopy_with_exceptions(partial_result)}
+                                yield yield_dict  # partial outputs
 
-                if component_name in scheduled_components:
-                    # If it's already scheduled for some reason, skip
-                    return
+                    if component_name in scheduled_components:
+                        # If it's already scheduled for some reason, skip
+                        return
 
-                # 2) Run the HIGHEST component by itself
-                scheduled_components.add(component_name)
-                comp_dict = self._get_component_with_graph_metadata_and_visits(
-                    component_name, component_visits[component_name]
-                )
-                component_inputs = self._consume_component_inputs(component_name, comp_dict, inputs_state)
-                component_inputs = self._add_missing_input_defaults(component_inputs, comp_dict["input_sockets"])
+                    # 2) Run the HIGHEST component by itself
+                    scheduled_components.add(component_name)
+                    comp_dict = self._get_component_with_graph_metadata_and_visits(
+                        component_name, component_visits[component_name]
+                    )
+                    component_inputs = self._consume_component_inputs(component_name, comp_dict, inputs_state)
+                    component_inputs = self._add_missing_input_defaults(component_inputs, comp_dict["input_sockets"])
 
-                component_pipeline_outputs = await self._run_component_async(
-                    component_name=component_name,
-                    component=comp_dict,
-                    component_inputs=component_inputs,
-                    component_visits=component_visits,
-                    parent_span=parent_span,
-                )
-
-                # Distribute outputs to downstream inputs; also prune outputs based on `include_outputs_from`
-                pruned = self._write_component_outputs(
-                    component_name=component_name,
-                    component_outputs=component_pipeline_outputs,
-                    inputs=inputs_state,
-                    receivers=cached_receivers[component_name],
-                    include_outputs_from=include_outputs_from,
-                )
-                if pruned or component_name in include_outputs_from:
-                    pipeline_outputs[component_name] = pruned
-
-                scheduled_components.remove(component_name)
-                if pruned or component_name in include_outputs_from:
-                    yield {component_name: _deepcopy_with_exceptions(pruned)}
-
-            async def _schedule_task(component_name: str) -> None:
-                """
-                Schedule a component to run.
-
-                We do NOT wait for it to finish here. This allows us to run other components concurrently.
-
-                :param component_name: The name of the component.
-                """
-
-                if component_name in scheduled_components:
-                    return  # already scheduled, do nothing
-
-                scheduled_components.add(component_name)
-
-                comp_dict = self._get_component_with_graph_metadata_and_visits(
-                    component_name, component_visits[component_name]
-                )
-                component_inputs = self._consume_component_inputs(component_name, comp_dict, inputs_state)
-                component_inputs = self._add_missing_input_defaults(component_inputs, comp_dict["input_sockets"])
-
-                async def _runner() -> Mapping[str, Any]:
-                    async with ready_sem:
-                        component_pipeline_outputs = await self._run_component_async(
-                            component_name=component_name,
-                            component=comp_dict,
-                            component_inputs=component_inputs,
-                            component_visits=component_visits,
-                            parent_span=parent_span,
-                        )
+                    component_pipeline_outputs = await self._run_component_async(
+                        component_name=component_name,
+                        component=comp_dict,
+                        component_inputs=component_inputs,
+                        component_visits=component_visits,
+                        parent_span=parent_span,
+                        collect_diagnostics=collect_diagnostics_flag,
+                    )
 
                     # Distribute outputs to downstream inputs; also prune outputs based on `include_outputs_from`
                     pruned = self._write_component_outputs(
@@ -342,131 +465,187 @@ class AsyncPipeline(PipelineBase):
                         pipeline_outputs[component_name] = pruned
 
                     scheduled_components.remove(component_name)
-                    return pruned
+                    if pruned or component_name in include_outputs_from:
+                        yield {component_name: _deepcopy_with_exceptions(pruned)}
 
-                task = asyncio.create_task(_runner())
-                running_tasks[task] = component_name
+                async def _schedule_task(component_name: str) -> None:
+                    """
+                    Schedule a component to run.
 
-            async def _wait_for_one_task_to_complete() -> AsyncIterator[dict[str, Any]]:
-                """
-                Wait for exactly one running task to finish, yield partial outputs.
+                    We do NOT wait for it to finish here. This allows us to run other components concurrently.
 
-                If no tasks are running, does nothing.
-                """
-                if running_tasks:
-                    done, _ = await asyncio.wait(running_tasks.keys(), return_when=asyncio.FIRST_COMPLETED)
-                    for finished in done:
-                        finished_component_name = running_tasks.pop(finished)
-                        partial_result = finished.result()
-                        scheduled_components.discard(finished_component_name)
-                        if partial_result:
-                            yield {finished_component_name: _deepcopy_with_exceptions(partial_result)}
+                    :param component_name: The name of the component.
+                    """
 
-            async def _wait_for_all_tasks_to_complete() -> AsyncIterator[dict[str, Any]]:
-                """
-                Wait for all running tasks to finish, yield partial outputs.
-                """
-                if running_tasks:
-                    done, _ = await asyncio.wait(running_tasks.keys(), return_when=asyncio.ALL_COMPLETED)
-                    for finished in done:
-                        finished_component_name = running_tasks.pop(finished)
-                        partial_result = finished.result()
-                        scheduled_components.discard(finished_component_name)
-                        if partial_result:
-                            yield {finished_component_name: _deepcopy_with_exceptions(partial_result)}
+                    if component_name in scheduled_components:
+                        return  # already scheduled, do nothing
 
-            # -------------------------------------------------
-            # MAIN SCHEDULING LOOP
-            # -------------------------------------------------
-            while True:
-                # 2) Build the priority queue of candidates
-                priority_queue = self._fill_queue(ordered_names, inputs_state, component_visits)
-                candidate = self._get_next_runnable_component(priority_queue, component_visits)
+                    scheduled_components.add(component_name)
 
-                if (candidate is None or candidate[0] == ComponentPriority.BLOCKED) and running_tasks:
-                    # We need to wait for one task to finish to make progress and potentially unblock the priority_queue
-                    async for partial_res in _wait_for_one_task_to_complete():
-                        yield partial_res
-                    continue
+                    comp_dict = self._get_component_with_graph_metadata_and_visits(
+                        component_name, component_visits[component_name]
+                    )
+                    component_inputs = self._consume_component_inputs(component_name, comp_dict, inputs_state)
+                    component_inputs = self._add_missing_input_defaults(component_inputs, comp_dict["input_sockets"])
 
-                if candidate is None and not running_tasks:
-                    # done
-                    break
+                    async def _runner() -> Mapping[str, Any]:
+                        async with ready_sem:
+                            component_pipeline_outputs = await self._run_component_async(
+                                component_name=component_name,
+                                component=comp_dict,
+                                component_inputs=component_inputs,
+                                component_visits=component_visits,
+                                parent_span=parent_span,
+                                collect_diagnostics=collect_diagnostics_flag,
+                            )
 
-                priority, comp_name, comp = candidate  # type: ignore
-
-                # If the next component is blocked, we do a check to see if the pipeline is possibly blocked and raise
-                # a warning if it is.
-                if priority == ComponentPriority.BLOCKED and not running_tasks:
-                    if self._is_pipeline_possibly_blocked(current_pipeline_outputs=pipeline_outputs):
-                        # Pipeline is most likely blocked (most likely a configuration issue) so we raise a warning.
-                        self._find_components_blocking_pipeline(
-                            priority_queue=priority_queue, component_visits=component_visits, inputs=inputs_state
+                        # Distribute outputs to downstream inputs; also prune outputs based on `include_outputs_from`
+                        pruned = self._write_component_outputs(
+                            component_name=component_name,
+                            component_outputs=component_pipeline_outputs,
+                            inputs=inputs_state,
+                            receivers=cached_receivers[component_name],
+                            include_outputs_from=include_outputs_from,
                         )
-                    # We always exit the loop since we cannot run the next component.
-                    break
+                        if pruned or component_name in include_outputs_from:
+                            pipeline_outputs[component_name] = pruned
 
-                if comp_name in scheduled_components:
-                    # We need to wait for one task to finish to make progress
-                    async for partial_res in _wait_for_one_task_to_complete():
-                        yield partial_res
-                    continue
+                        scheduled_components.remove(component_name)
+                        return pruned
 
-                if priority == ComponentPriority.HIGHEST:
-                    # 1) run alone
-                    async for partial_res in _run_highest_in_isolation(comp_name):
-                        yield partial_res
-                    # then continue the loop
-                    continue
+                    task = asyncio.create_task(_runner())
+                    running_tasks[task] = component_name
 
-                if priority == ComponentPriority.READY:
-                    # 1) schedule this one
-                    await _schedule_task(comp_name)
+                async def _wait_for_one_task_to_complete() -> AsyncIterator[dict[str, Any]]:
+                    """
+                    Wait for exactly one running task to finish, yield partial outputs.
 
-                    # 2) Possibly schedule more READY tasks if concurrency not fully used
-                    while len(priority_queue) > 0 and not ready_sem.locked():
-                        peek_prio, peek_name = priority_queue.peek()
-                        if peek_prio in (ComponentPriority.BLOCKED, ComponentPriority.HIGHEST):
-                            # can't run or must run alone => skip
-                            break
-                        if peek_prio == ComponentPriority.READY:
-                            priority_queue.pop()
-                            await _schedule_task(peek_name)
-                            # keep adding while concurrency is not locked
-                            continue
+                    If no tasks are running, does nothing.
+                    """
+                    if running_tasks:
+                        done, _ = await asyncio.wait(running_tasks.keys(), return_when=asyncio.FIRST_COMPLETED)
+                        for finished in done:
+                            finished_component_name = running_tasks.pop(finished)
+                            partial_result = finished.result()
+                            scheduled_components.discard(finished_component_name)
+                            if partial_result:
+                                yield {finished_component_name: _deepcopy_with_exceptions(partial_result)}
 
-                        # The next is DEFER/DEFER_LAST => we only schedule it if it "becomes READY"
-                        # We'll handle it in the next iteration or with incremental waiting
+                async def _wait_for_all_tasks_to_complete() -> AsyncIterator[dict[str, Any]]:
+                    """
+                    Wait for all running tasks to finish, yield partial outputs.
+                    """
+                    if running_tasks:
+                        done, _ = await asyncio.wait(running_tasks.keys(), return_when=asyncio.ALL_COMPLETED)
+                        for finished in done:
+                            finished_component_name = running_tasks.pop(finished)
+                            partial_result = finished.result()
+                            scheduled_components.discard(finished_component_name)
+                            if partial_result:
+                                yield {finished_component_name: _deepcopy_with_exceptions(partial_result)}
+
+                # -------------------------------------------------
+                # MAIN SCHEDULING LOOP
+                # -------------------------------------------------
+                while True:
+                    # 2) Build the priority queue of candidates
+                    priority_queue = self._fill_queue(ordered_names, inputs_state, component_visits)
+                    candidate = self._get_next_runnable_component(priority_queue, component_visits)
+
+                    if (candidate is None or candidate[0] == ComponentPriority.BLOCKED) and running_tasks:
+                        # We need to wait for one task to finish to make progress and potentially unblock the priority_queue
+                        async for partial_res in _wait_for_one_task_to_complete():
+                            yield partial_res
+                        continue
+
+                    if candidate is None and not running_tasks:
+                        # done
                         break
 
-                # We only schedule components with priority DEFER or DEFER_LAST when no other tasks are running
-                elif priority in (ComponentPriority.DEFER, ComponentPriority.DEFER_LAST) and not running_tasks:
-                    if len(priority_queue) > 0:
-                        comp_name, topological_sort = self._tiebreak_waiting_components(
-                            component_name=comp_name,
-                            priority=priority,
-                            priority_queue=priority_queue,
-                            topological_sort=cached_topological_sort,
-                        )
-                        cached_topological_sort = topological_sort
+                    priority, comp_name, comp = candidate  # type: ignore
 
-                    await _schedule_task(comp_name)
+                    # If the next component is blocked, we do a check to see if the pipeline is possibly blocked and raise
+                    # a warning if it is.
+                    if priority == ComponentPriority.BLOCKED and not running_tasks:
+                        if self._is_pipeline_possibly_blocked(current_pipeline_outputs=pipeline_outputs):
+                            # Pipeline is most likely blocked (most likely a configuration issue) so we raise a warning.
+                            self._find_components_blocking_pipeline(
+                                priority_queue=priority_queue, component_visits=component_visits, inputs=inputs_state
+                            )
+                        # We always exit the loop since we cannot run the next component.
+                        break
 
-                # To make progress, we wait for one task to complete before re-starting the loop
-                async for partial_res in _wait_for_one_task_to_complete():
+                    if comp_name in scheduled_components:
+                        # We need to wait for one task to finish to make progress
+                        async for partial_res in _wait_for_one_task_to_complete():
+                            yield partial_res
+                        continue
+
+                    if priority == ComponentPriority.HIGHEST:
+                        # 1) run alone
+                        async for partial_res in _run_highest_in_isolation(comp_name):
+                            yield partial_res
+                        # then continue the loop
+                        continue
+
+                    if priority == ComponentPriority.READY:
+                        # 1) schedule this one
+                        await _schedule_task(comp_name)
+
+                        # 2) Possibly schedule more READY tasks if concurrency not fully used
+                        while len(priority_queue) > 0 and not ready_sem.locked():
+                            peek_prio, peek_name = priority_queue.peek()
+                            if peek_prio in (ComponentPriority.BLOCKED, ComponentPriority.HIGHEST):
+                                # can't run or must run alone => skip
+                                break
+                            if peek_prio == ComponentPriority.READY:
+                                priority_queue.pop()
+                                await _schedule_task(peek_name)
+                                # keep adding while concurrency is not locked
+                                continue
+
+                            # The next is DEFER/DEFER_LAST => we only schedule it if it "becomes READY"
+                            # We'll handle it in the next iteration or with incremental waiting
+                            break
+
+                    # We only schedule components with priority DEFER or DEFER_LAST when no other tasks are running
+                    elif priority in (ComponentPriority.DEFER, ComponentPriority.DEFER_LAST) and not running_tasks:
+                        if len(priority_queue) > 0:
+                            comp_name, topological_sort = self._tiebreak_waiting_components(
+                                component_name=comp_name,
+                                priority=priority,
+                                priority_queue=priority_queue,
+                                topological_sort=cached_topological_sort,
+                            )
+                            cached_topological_sort = topological_sort
+
+                        await _schedule_task(comp_name)
+
+                    # To make progress, we wait for one task to complete before re-starting the loop
+                    async for partial_res in _wait_for_one_task_to_complete():
+                        yield partial_res
+
+                # End main loop
+
+                # 3) Drain leftover tasks
+                async for partial_res in _wait_for_all_tasks_to_complete():
                     yield partial_res
 
-            # End main loop
+                # 4) Add diagnostics to output if enabled
+                if collect_diagnostics_flag:
+                    diagnostics = get_retrieval_diagnostics()
+                    if diagnostics:
+                        summary = diagnostics.to_summary()
+                        pipeline_outputs[DIAGNOSTICS_OUTPUT_KEY] = summary.to_dict()
 
-            # 3) Drain leftover tasks
-            async for partial_res in _wait_for_all_tasks_to_complete():
-                yield partial_res
-
-            # 4) Yield final pipeline outputs
-            yield pipeline_outputs
+                # 5) Yield final pipeline outputs
+                yield pipeline_outputs
 
     async def run_async(
-        self, data: dict[str, Any], include_outputs_from: set[str] | None = None, concurrency_limit: int = 4
+        self,
+        data: dict[str, Any],
+        include_outputs_from: set[str] | None = None,
+        concurrency_limit: int = 4,
     ) -> dict[str, Any]:
         """
         Provides an asynchronous interface to run the pipeline with provided input data.
@@ -577,13 +756,18 @@ class AsyncPipeline(PipelineBase):
         """
         final: dict[str, Any] = {}
         async for partial in self.run_async_generator(
-            data=data, concurrency_limit=concurrency_limit, include_outputs_from=include_outputs_from
+            data=data,
+            concurrency_limit=concurrency_limit,
+            include_outputs_from=include_outputs_from,
         ):
             final = partial
         return final or {}
 
     def run(
-        self, data: dict[str, Any], include_outputs_from: set[str] | None = None, concurrency_limit: int = 4
+        self,
+        data: dict[str, Any],
+        include_outputs_from: set[str] | None = None,
+        concurrency_limit: int = 4,
     ) -> dict[str, Any]:
         """
         Provides a synchronous interface to run the pipeline with given input data.
@@ -699,7 +883,9 @@ class AsyncPipeline(PipelineBase):
             # No running loop: safe to use asyncio.run()
             return asyncio.run(
                 self.run_async(
-                    data=data, include_outputs_from=include_outputs_from, concurrency_limit=concurrency_limit
+                    data=data,
+                    include_outputs_from=include_outputs_from,
+                    concurrency_limit=concurrency_limit,
                 )
             )
         else:

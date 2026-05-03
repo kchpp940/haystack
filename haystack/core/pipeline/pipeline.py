@@ -25,12 +25,164 @@ from haystack.core.pipeline.breakpoint import (
     _validate_pipeline_snapshot_against_pipeline,
 )
 from haystack.core.pipeline.utils import _deepcopy_with_exceptions
+from haystack.dataclasses import Document
 from haystack.dataclasses.breakpoints import AgentBreakpoint, Breakpoint, PipelineSnapshot
+from haystack.diagnostics import (
+    PromptBuilderDiagnostics,
+    RankerDiagnostics,
+    RetrieverDiagnostics,
+    get_retrieval_diagnostics,
+    is_retrieval_diagnostics_enabled,
+)
 from haystack.telemetry import pipeline_running
 from haystack.utils import _deserialize_value_with_schema
 from haystack.utils.misc import _get_output_dir
 
 logger = logging.getLogger(__name__)
+
+DIAGNOSTICS_OUTPUT_KEY = "_retrieval_diagnostics"
+
+
+def _is_retriever_component(instance: Any) -> bool:
+    class_name = instance.__class__.__name__
+    module_name = instance.__class__.__module__
+    return "Retriever" in class_name or "retrievers" in module_name
+
+
+def _is_ranker_component(instance: Any) -> bool:
+    class_name = instance.__class__.__name__
+    module_name = instance.__class__.__module__
+    return "Ranker" in class_name or "rankers" in module_name
+
+
+def _is_prompt_builder_component(instance: Any) -> bool:
+    class_name = instance.__class__.__name__
+    module_name = instance.__class__.__module__
+    return "PromptBuilder" in class_name or "builders.prompt_builder" in module_name
+
+
+def _collect_retriever_diagnostics(
+    component_name: str,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+) -> RetrieverDiagnostics | None:
+    documents = outputs.get("documents", [])
+    if not isinstance(documents, list):
+        return None
+
+    query = inputs.get("query")
+    if query is None:
+        query_embedding = inputs.get("query_embedding")
+        if query_embedding is not None:
+            query = "<embedding>"
+
+    top_k = inputs.get("top_k")
+    filters = inputs.get("filters")
+
+    docs_list: list[Document] = []
+    for doc in documents:
+        if isinstance(doc, Document):
+            docs_list.append(doc)
+
+    return RetrieverDiagnostics.from_documents(
+        component_name=component_name,
+        documents=docs_list,
+        query=query if isinstance(query, str) else None,
+        top_k=top_k if isinstance(top_k, int) else None,
+        filters=filters if isinstance(filters, dict) else None,
+    )
+
+
+def _collect_ranker_diagnostics(
+    component_name: str,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+) -> RankerDiagnostics | None:
+    input_docs = inputs.get("documents", [])
+    output_docs = outputs.get("documents", [])
+
+    if not isinstance(input_docs, list) or not isinstance(output_docs, list):
+        return None
+
+    input_list: list[Document] = []
+    for doc in input_docs:
+        if isinstance(doc, Document):
+            input_list.append(doc)
+
+    output_list: list[Document] = []
+    for doc in output_docs:
+        if isinstance(doc, Document):
+            output_list.append(doc)
+
+    top_k = inputs.get("top_k")
+
+    return RankerDiagnostics.from_documents(
+        component_name=component_name,
+        input_documents=input_list,
+        output_documents=output_list,
+        top_k=top_k if isinstance(top_k, int) else None,
+    )
+
+
+def _collect_prompt_builder_diagnostics(
+    component_name: str,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+    relevance_threshold: float = 0.1,
+) -> PromptBuilderDiagnostics | None:
+    documents = inputs.get("documents", [])
+    if not isinstance(documents, list):
+        return None
+
+    prompt = outputs.get("prompt")
+    if prompt is None:
+        prompt = outputs.get("messages")
+        if prompt is not None:
+            prompt = str(prompt)
+
+    template = inputs.get("template")
+
+    docs_list: list[Document] = []
+    for doc in documents:
+        if isinstance(doc, Document):
+            docs_list.append(doc)
+
+    return PromptBuilderDiagnostics.from_documents_and_prompt(
+        component_name=component_name,
+        documents=docs_list,
+        prompt=prompt if isinstance(prompt, str) else None,
+        template=template if isinstance(template, str) else None,
+        relevance_threshold=relevance_threshold,
+    )
+
+
+def _collect_component_diagnostics(
+    component_name: str,
+    instance: Any,
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+) -> None:
+    diagnostics = get_retrieval_diagnostics()
+    if diagnostics is None:
+        return
+
+    diagnostics.component_inputs[component_name] = _deepcopy_with_exceptions(inputs)
+    diagnostics.component_outputs[component_name] = _deepcopy_with_exceptions(outputs)
+
+    if _is_retriever_component(instance):
+        retriever_diag = _collect_retriever_diagnostics(component_name, inputs, outputs)
+        if retriever_diag:
+            diagnostics.retrievers[component_name] = retriever_diag
+
+    elif _is_ranker_component(instance):
+        ranker_diag = _collect_ranker_diagnostics(component_name, inputs, outputs)
+        if ranker_diag:
+            diagnostics.rankers[component_name] = ranker_diag
+
+    elif _is_prompt_builder_component(instance):
+        prompt_diag = _collect_prompt_builder_diagnostics(component_name, inputs, outputs)
+        if prompt_diag:
+            diagnostics.prompt_builders[component_name] = prompt_diag
 
 
 class Pipeline(PipelineBase):
@@ -49,6 +201,7 @@ class Pipeline(PipelineBase):
         parent_span: tracing.Span | None = None,
         *,
         break_point: Breakpoint | None = None,
+        collect_diagnostics: bool = False,
     ) -> Mapping[str, Any]:
         """
         Runs a Component with the given inputs.
@@ -59,6 +212,7 @@ class Pipeline(PipelineBase):
         :param component_visits: Current state of component visits.
         :param parent_span: The parent span to use for the newly created span.
             This is to allow tracing to be correctly linked to the pipeline run.
+        :param collect_diagnostics: Whether to collect retrieval diagnostics for this component.
         :raises PipelineRuntimeError: If Component doesn't return a dictionary.
         :return: The output of the Component.
         """
@@ -105,6 +259,15 @@ class Pipeline(PipelineBase):
                 raise PipelineRuntimeError.from_invalid_output(component_name, instance.__class__, component_output)
 
             _validate_component_output_keys(component_name, component, component_output)
+
+            # Collect diagnostics if enabled
+            if collect_diagnostics:
+                _collect_component_diagnostics(
+                    component_name=component_name,
+                    instance=instance,
+                    inputs=inputs,
+                    outputs=dict(component_output),
+                )
 
             span.set_tag(_COMPONENT_VISITS, component_visits[component_name])
             span.set_content_tag(_COMPONENT_OUTPUT, component_output)
@@ -288,6 +451,8 @@ class Pipeline(PipelineBase):
         # We store them here for easy access.
         cached_receivers = {name: self._find_receivers_from(name) for name in ordered_component_names}
 
+        collect_diagnostics_flag = is_retrieval_diagnostics_enabled()
+
         with tracing.tracer.trace(
             "haystack.pipeline.run",
             tags={
@@ -384,6 +549,7 @@ class Pipeline(PipelineBase):
                         parent_span=span,
                         # A break point is provided to stop the pipeline at a specific component
                         break_point=break_point if isinstance(break_point, Breakpoint) else None,
+                        collect_diagnostics=collect_diagnostics_flag,
                     )
                 except (BreakpointException, PipelineRuntimeError) as error:
                     saved_break_point: Breakpoint | AgentBreakpoint
@@ -450,5 +616,12 @@ class Pipeline(PipelineBase):
                     "2. The component did not reach the visit count specified in the pipeline_breakpoint",
                     pipeline_breakpoint=break_point,
                 )
+
+            # Add diagnostics to output if enabled
+            if collect_diagnostics_flag:
+                diagnostics = get_retrieval_diagnostics()
+                if diagnostics:
+                    summary = diagnostics.to_summary()
+                    pipeline_outputs[DIAGNOSTICS_OUTPUT_KEY] = summary.to_dict()
 
             return pipeline_outputs
