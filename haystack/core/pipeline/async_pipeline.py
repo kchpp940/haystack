@@ -274,8 +274,11 @@ class AsyncPipeline(PipelineBase):
                 comp_dict = self._get_component_with_graph_metadata_and_visits(
                     component_name, component_visits[component_name]
                 )
-                component_inputs = self._consume_component_inputs(component_name, comp_dict, inputs_state)
-                component_inputs = self._add_missing_input_defaults(component_inputs, comp_dict["input_sockets"])
+                component_inputs = self._prepare_component_inputs(
+                    component_name=component_name,
+                    component=comp_dict,
+                    inputs=inputs_state,
+                )
 
                 component_pipeline_outputs = await self._run_component_async(
                     component_name=component_name,
@@ -285,16 +288,14 @@ class AsyncPipeline(PipelineBase):
                     parent_span=parent_span,
                 )
 
-                # Distribute outputs to downstream inputs; also prune outputs based on `include_outputs_from`
-                pruned = self._write_component_outputs(
+                pruned = self._update_pipeline_outputs(
                     component_name=component_name,
                     component_outputs=component_pipeline_outputs,
                     inputs=inputs_state,
-                    receivers=cached_receivers[component_name],
+                    cached_receivers=cached_receivers,
                     include_outputs_from=include_outputs_from,
+                    pipeline_outputs=pipeline_outputs,
                 )
-                if pruned or component_name in include_outputs_from:
-                    pipeline_outputs[component_name] = pruned
 
                 scheduled_components.remove(component_name)
                 if pruned or component_name in include_outputs_from:
@@ -317,8 +318,11 @@ class AsyncPipeline(PipelineBase):
                 comp_dict = self._get_component_with_graph_metadata_and_visits(
                     component_name, component_visits[component_name]
                 )
-                component_inputs = self._consume_component_inputs(component_name, comp_dict, inputs_state)
-                component_inputs = self._add_missing_input_defaults(component_inputs, comp_dict["input_sockets"])
+                component_inputs = self._prepare_component_inputs(
+                    component_name=component_name,
+                    component=comp_dict,
+                    inputs=inputs_state,
+                )
 
                 async def _runner() -> Mapping[str, Any]:
                     async with ready_sem:
@@ -330,16 +334,14 @@ class AsyncPipeline(PipelineBase):
                             parent_span=parent_span,
                         )
 
-                    # Distribute outputs to downstream inputs; also prune outputs based on `include_outputs_from`
-                    pruned = self._write_component_outputs(
+                    pruned = self._update_pipeline_outputs(
                         component_name=component_name,
                         component_outputs=component_pipeline_outputs,
                         inputs=inputs_state,
-                        receivers=cached_receivers[component_name],
+                        cached_receivers=cached_receivers,
                         include_outputs_from=include_outputs_from,
+                        pipeline_outputs=pipeline_outputs,
                     )
-                    if pruned or component_name in include_outputs_from:
-                        pipeline_outputs[component_name] = pruned
 
                     scheduled_components.remove(component_name)
                     return pruned

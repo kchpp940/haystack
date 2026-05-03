@@ -1526,6 +1526,67 @@ class PipelineBase:  # noqa: PLW1641
         """
         return len(priority_queue) == 0 or priority_queue.peek()[0] > ComponentPriority.READY
 
+    def _prepare_component_inputs(
+        self,
+        component_name: str,
+        component: dict[str, Any],
+        inputs: InputsType,
+        is_resume: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Prepares inputs for a component by consuming from the global inputs state and adding missing defaults.
+
+        This method unifies the input preparation logic used by both Pipeline and AsyncPipeline.
+
+        :param component_name: Name of the component.
+        :param component: Component metadata dictionary (with instance, input_sockets, etc.)
+        :param inputs: Global inputs state.
+        :param is_resume: Whether this is a resume from a pipeline snapshot.
+        :returns: The prepared inputs for the component.
+        """
+        component_inputs = self._consume_component_inputs(
+            component_name=component_name,
+            component=component,
+            inputs=inputs,
+            is_resume=is_resume,
+        )
+        return self._add_missing_input_defaults(component_inputs, component["input_sockets"])
+
+    def _update_pipeline_outputs(
+        self,
+        component_name: str,
+        component_outputs: Mapping[str, Any],
+        inputs: InputsType,
+        cached_receivers: dict[str, list[tuple[str, OutputSocket, InputSocket, ConversionStrategyType]]],
+        include_outputs_from: set[str],
+        pipeline_outputs: dict[str, Any],
+    ) -> Mapping[str, Any]:
+        """
+        Updates the global inputs state with component outputs and manages pipeline outputs collection.
+
+        This method unifies the output handling logic used by both Pipeline and AsyncPipeline.
+        It distributes outputs to downstream components and updates the pipeline_outputs dictionary
+        based on include_outputs_from settings.
+
+        :param component_name: Name of the component that produced the outputs.
+        :param component_outputs: Outputs from the component.
+        :param inputs: Global inputs state to update.
+        :param cached_receivers: Cached receiver information for all components.
+        :param include_outputs_from: Set of component names whose outputs should always be included.
+        :param pipeline_outputs: Dictionary to update with collected outputs.
+        :returns: The pruned outputs (after removing consumed outputs), useful for async generator yielding.
+        """
+        pruned = self._write_component_outputs(
+            component_name=component_name,
+            component_outputs=component_outputs,
+            inputs=inputs,
+            receivers=cached_receivers[component_name],
+            include_outputs_from=include_outputs_from,
+        )
+        if pruned or component_name in include_outputs_from:
+            pipeline_outputs[component_name] = pruned
+        return pruned
+
     @staticmethod
     def validate_pipeline(priority_queue: FIFOPriorityQueue) -> None:
         """

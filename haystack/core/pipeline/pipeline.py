@@ -345,14 +345,12 @@ class Pipeline(PipelineBase):
                     is_resume = name_to_check == component_name
                 else:
                     is_resume = False
-                component_inputs = self._consume_component_inputs(
-                    component_name=component_name, component=component, inputs=inputs, is_resume=is_resume
+                component_inputs = self._prepare_component_inputs(
+                    component_name=component_name,
+                    component=component,
+                    inputs=inputs,
+                    is_resume=is_resume,
                 )
-
-                # We need to add missing defaults using default values from input sockets because the run signature
-                # might not provide these defaults for components with inputs defined dynamically upon component
-                # initialization
-                component_inputs = self._add_missing_input_defaults(component_inputs, component["input_sockets"])
 
                 # Scenario 1: Pipeline snapshot is provided to resume the pipeline at a specific component
                 # Deserialize the component_inputs if they are passed in the pipeline_snapshot.
@@ -428,18 +426,14 @@ class Pipeline(PipelineBase):
                     error.pipeline_snapshot_file_path = full_file_path
                     raise error
 
-                # Updates global input state with component outputs and returns outputs that should go to
-                # pipeline outputs.
-                component_pipeline_outputs = self._write_component_outputs(
+                self._update_pipeline_outputs(
                     component_name=component_name,
                     component_outputs=component_outputs,
                     inputs=inputs,
-                    receivers=cached_receivers[component_name],
+                    cached_receivers=cached_receivers,
                     include_outputs_from=include_outputs_from,
+                    pipeline_outputs=pipeline_outputs,
                 )
-
-                if component_pipeline_outputs or component_name in include_outputs_from:
-                    pipeline_outputs[component_name] = component_pipeline_outputs
                 if self._is_queue_stale(priority_queue):
                     priority_queue = self._fill_queue(ordered_component_names, inputs, component_visits)
 
